@@ -122,6 +122,17 @@ def build_request_payload(
     which reports through ``pre/post_auxiliary_call``) share it."""
     from agent.conversation_loop import _redecorate_prompt_cache_for_provider
 
+    # A registered terminal-response guard evaluates the complete candidate after
+    # streaming has ended. Set this before reset so any pending scrubber tail from
+    # a rejected candidate cannot leak while the next request is prepared.
+    try:
+        from hermes_cli.lifecycle import has_hook
+        agent._defer_final_response_stream_delivery = bool(has_hook("pre_final_response"))
+    except Exception:  # health: allow BLE001 -- plugin discovery can fail arbitrarily; buffer without logging secrets
+        # Hook availability is unknown: buffer until the final-response path can
+        # consult the directive, rather than publishing an unapproved candidate.
+        # The probe exception may contain secrets, so do not log its value.
+        agent._defer_final_response_stream_delivery = True
     # The real request about to go out refreshes the cache entry itself.
     cancel_prompt_cache_warming(agent, "new request in flight")
     agent._reset_stream_delivery_tracking()
