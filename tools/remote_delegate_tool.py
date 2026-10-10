@@ -24,21 +24,15 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 def _load_remote_delegation_config() -> dict:
-    """Read the active profile's remote-delegation configuration."""
+    """Read the active profile's configuration; never use a process-global fallback."""
     try:
         from hermes_cli.config import load_config_readonly
 
         config = load_config_readonly()
-        section = config.get("remote_delegation") if isinstance(config, dict) else None
-        return section if isinstance(section, dict) else {}
-    except Exception:
-        try:
-            from cli import CLI_CONFIG
-
-            section = CLI_CONFIG.get("remote_delegation")
-            return section if isinstance(section, dict) else {}
-        except Exception:
-            return {}
+    except Exception:  # health: allow BLE001 -- config failures may contain secrets; fail closed without logging or using another profile's cached config
+        return {}
+    section = config.get("remote_delegation") if isinstance(config, dict) else None
+    return section if isinstance(section, dict) else {}
 
 
 def _target_config(target: Any) -> Optional[Dict[str, str]]:

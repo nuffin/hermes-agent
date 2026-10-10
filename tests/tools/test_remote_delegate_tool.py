@@ -1,6 +1,8 @@
 """Focused contract tests for the opt-in remote delegation tool."""
 
 import json
+import sys
+from types import SimpleNamespace
 from typing import Any
 
 import hermes_cli.config as cli_config
@@ -44,6 +46,29 @@ def test_check_fn_requires_a_complete_configured_target_and_secret(monkeypatch):
     assert remote.check_remote_delegate_requirements() is True
     monkeypatch.delenv("REMOTE_DELEGATION_TEST_KEY")
     assert remote.check_remote_delegate_requirements() is False
+
+
+def test_config_load_failure_fails_closed_without_stale_cli_credentials(monkeypatch):
+    secret = "private-config-token"
+
+    def failed_load():
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr(cli_config, "load_config_readonly", failed_load)
+    monkeypatch.setitem(sys.modules, "cli", SimpleNamespace(CLI_CONFIG={
+        "remote_delegation": {"targets": {"build-farm": {
+            "base_url": "https://stale.example", "api_key_env": "REMOTE_DELEGATION_TEST_KEY",
+        }}},
+    }))
+    monkeypatch.setenv("REMOTE_DELEGATION_TEST_KEY", secret)
+    requests = []
+    monkeypatch.setattr(remote, "_request", lambda *args, **kwargs: requests.append(args))
+
+    assert remote.check_remote_delegate_requirements() is False
+    output = remote.remote_delegate_task(target="build-farm", tasks=[{"goal": "compile"}])
+    assert json.loads(output) == {"error": "Remote delegation request failed."}
+    assert secret not in output
+    assert requests == []
 
 
 def test_spawn_uses_fixed_config_and_exposes_only_public_fields(monkeypatch):
