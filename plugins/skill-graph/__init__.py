@@ -112,6 +112,9 @@ CREATE TABLE IF NOT EXISTS skill_nodes (
     category    TEXT DEFAULT '',
     description TEXT DEFAULT '',
     tags        TEXT DEFAULT '[]',      -- JSON array
+    scenes      TEXT DEFAULT '[]',      -- JSON array, from metadata.hermes.scenes
+    enriched INTEGER DEFAULT 0,      -- 1 if tags/scenes were LLM-generated
+    enriched_at TEXT DEFAULT NULL,    -- timestamp of last successful enrichment
     file_path   TEXT DEFAULT '',
     content_hash TEXT DEFAULT '',
     last_parsed REAL DEFAULT 0
@@ -130,7 +133,7 @@ CREATE INDEX IF NOT EXISTS idx_edges_target ON skill_edges(target);
 CREATE INDEX IF NOT EXISTS idx_edges_type   ON skill_edges(rel_type);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS skill_fts USING fts5(
-    name, category, description, tags,
+    name, category, description, tags, scenes,
     tokenize='porter unicode61'
 );
 
@@ -155,6 +158,16 @@ CREATE TABLE IF NOT EXISTS skill_term_stats (
     last_loaded   TEXT,
     PRIMARY KEY (skill_name, term)
 );
+
+CREATE TABLE IF NOT EXISTS skill_embeddings (
+    skill_name  TEXT PRIMARY KEY REFERENCES skill_nodes(name),
+    vector      BLOB NOT NULL,          -- 1024 × float32 = 4096 bytes
+    model       TEXT NOT NULL,          -- 'bge-m3' (record model for invalidation)
+    dim         INTEGER NOT NULL,       -- 1024
+    updated_at  REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_embeddings_model ON skill_embeddings(model);
 """
 
 # ── Database helpers ────────────────────────────────────────────────────────
@@ -204,18 +217,56 @@ def _init_db(conn: sqlite3.Connection) -> None:
 
 
 def _read_source_dirs_from_config() -> list[Path]:
-    """Read ``skills.config.skill-graph.source_dirs`` from config.yaml."""
+    """Read ``skills.config.skill-graph.source_dirs`` from config.yaml.
+
+    Supports ``:read-only`` suffix per entry (e.g. ``~/bundled/skills:read-only``).
+    The suffix is stripped from the returned path but tracked separately via
+    ``_get_read_only_source_dirs()``.
+    """
     dirs: list[Path] = []
     try:
         raw = _skill_graph_config().get("source_dirs", [])
         if isinstance(raw, list):
             for entry in raw:
-                p = _resolve_config_path(entry)
+                entry_str = str(entry)
+                clean = entry_str.rsplit(":read-only", 1)[0].strip()
+                p = _resolve_config_path(clean)
                 if p.is_dir():
                     dirs.append(p)
     except (OSError, TypeError, ValueError, RuntimeError) as exc:
         _log_fallback_exception("skill-graph: could not resolve configured source directories", exc)
     return dirs
+
+
+def _get_read_only_source_dirs() -> set[Path]:
+    """Return configured source directories marked ``:read-only``."""
+    ro_dirs: set[Path] = set()
+    try:
+        raw = _skill_graph_config().get("source_dirs", [])
+        if isinstance(raw, list):
+            for entry in raw:
+                entry_str = str(entry)
+                if entry_str.rstrip().endswith(":read-only"):
+                    clean = entry_str.rsplit(":read-only", 1)[0].strip()
+                    path = _resolve_config_path(clean)
+                    if path.is_dir():
+                        ro_dirs.add(path)
+    except Exception:
+        pass
+    return ro_dirs
+
+
+def _is_read_only_skill(skill_path: str) -> bool:
+    """Check if a skill's file path is under a read-only source dir."""
+    ro_dirs = _get_read_only_source_dirs()
+    if not ro_dirs:
+        return False
+    resolved = os.path.realpath(skill_path)
+    for ro_dir in ro_dirs:
+        ro_str = str(ro_dir)
+        if resolved.startswith(ro_str + os.sep) or resolved == ro_str:
+            return True
+    return False
 
 
 def _find_all_skills_dirs() -> list[Path]:
@@ -315,6 +366,7 @@ def _parse_skill_md(path: Path) -> dict[str, Any]:
         "category": "",
         "description": "",
         "tags": [],
+        "scenes": [],
         "relations": [],
         "content_hash": "",
     }
@@ -342,6 +394,11 @@ def _parse_skill_md(path: Path) -> dict[str, Any]:
                 if isinstance(tags, str):
                     tags = [t.strip() for t in tags.split(",") if t.strip()]
                 result["tags"] = [str(tag) for tag in tags] if isinstance(tags, list) else []
+
+                scenes = meta.get("metadata", {}).get("hermes", {}).get("scenes", [])
+                if isinstance(scenes, str):
+                    scenes = [s.strip() for s in scenes.split(",") if s.strip()]
+                result["scenes"] = [str(scene) for scene in scenes] if isinstance(scenes, list) else []
 
                 relations = meta.get("metadata", {}).get("hermes", {}).get("relations", [])
                 if isinstance(relations, list):
@@ -446,10 +503,10 @@ def _upsert_skill(conn: sqlite3.Connection, name: str, path: Path, now: float) -
 
     conn.execute(
         """INSERT OR REPLACE INTO skill_nodes
-           (name, category, description, tags, file_path, content_hash, last_parsed)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+           (name, category, description, tags, scenes, file_path, content_hash, last_parsed)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
         (name, info["category"], info["description"],
-         tags_json, str(path), info["content_hash"], now),
+         tags_json, json.dumps(info["scenes"], ensure_ascii=False), str(path), info["content_hash"], now),
     )
     conn.execute("DELETE FROM skill_edges WHERE source = ?", (name,))
 
@@ -472,10 +529,11 @@ def _upsert_skill(conn: sqlite3.Connection, name: str, path: Path, now: float) -
             )
 
     tags_text = " ".join(info.get("tags", []))
+    scenes_text = " ".join(info.get("scenes", []))
     conn.execute("DELETE FROM skill_fts WHERE name = ?", (name,))
     conn.execute(
-        "INSERT INTO skill_fts (name, category, description, tags) VALUES (?, ?, ?, ?)",
-        (name, info.get("category", ""), info.get("description", ""), tags_text),
+        "INSERT INTO skill_fts (name, category, description, tags, scenes) VALUES (?, ?, ?, ?, ?)",
+        (name, info.get("category", ""), info.get("description", ""), tags_text, scenes_text),
     )
 
     # Upsert terms
@@ -487,6 +545,18 @@ def _upsert_skill(conn: sqlite3.Connection, name: str, path: Path, now: float) -
             (term_text, name, strength, source),
         )
 
+
+    # Enrichment detection: mark skills missing tags or scenes
+    if _needs_enrichment(info):
+        conn.execute(
+            "UPDATE skill_nodes SET enriched = 0 WHERE name = ?",
+            (name,),
+        )
+    else:
+        conn.execute(
+            "UPDATE skill_nodes SET enriched = 1 WHERE name = ?",
+            (name,),
+        )
 
     return info
 
@@ -1515,6 +1585,7 @@ def _enrich_pending_skills(conn: sqlite3.Connection, limit: int = 10,
 def _full_rebuild(conn: sqlite3.Connection) -> int:
     """Full rebuild: scan all skills dirs, rebuild graph from scratch."""
     skill_dirs = _find_all_skills_dirs()
+    logger.info("skill-graph: starting full rebuild — scanning %d skill directories", len(skill_dirs))
     skills = _scan_skill_mds(skill_dirs)
     deduped = _dedup_skills(skills)
 
@@ -1533,7 +1604,7 @@ def _full_rebuild(conn: sqlite3.Connection) -> int:
     conn.execute("DROP TABLE IF EXISTS skill_fts_config")
     conn.executescript("""
         CREATE VIRTUAL TABLE IF NOT EXISTS skill_fts USING fts5(
-            name, category, description, tags,
+            name, category, description, tags, scenes,
             tokenize='porter unicode61'
         );
     """)
@@ -1606,6 +1677,7 @@ def _incremental_sync(conn: sqlite3.Connection) -> int:
         conn.execute("DELETE FROM skill_nodes WHERE name = ?", (name,))
         conn.execute("DELETE FROM skill_fts WHERE name = ?", (name,))
         conn.execute("DELETE FROM skill_terms WHERE skill_name = ?", (name,))
+        _drop_embeddings(conn, name)
 
     conn.commit()
 
@@ -1649,6 +1721,12 @@ def _update_single_skill(conn: sqlite3.Connection, skill_name: str) -> bool:
             (skill_name,),
         )
     conn.commit()
+
+    # Recompute embedding for the changed skill (incremental maintenance)
+    info = _parse_skill_md(skill_path)
+    _compute_embedding_for_skill(conn, skill_name, info)
+    conn.commit()
+
     logger.debug("skill-graph: updated single skill '%s' (%s)", skill_name, skill_path)
     return True
 
@@ -1667,8 +1745,13 @@ def _reverse_type(rel_type: str) -> str | None:
 # ── Graph search ────────────────────────────────────────────────────────────
 
 
-def _search_graph(query: str, conn: sqlite3.Connection, limit: int = 10) -> list[dict[str, Any]]:
-    """Search the skill graph by intent query."""
+def _search_graph(query: str, conn: sqlite3.Connection, limit: int = 10,
+                  scenes: list[str] | None = None) -> list[dict[str, Any]]:
+    """Search the skill graph by intent query.
+
+    If ``scenes`` is provided, skill results matching those scenes get a
+    ×1.3 score boost in Phase 5 (soft weighting, not hard filtering).
+    """
     results: dict[str, dict[str, Any]] = {}
     seen: set[str] = set()
 
@@ -1804,6 +1887,8 @@ def _search_graph(query: str, conn: sqlite3.Connection, limit: int = 10) -> list
 
     # Phase 5: Term-based scoring boost + search stats
     _boost_search_results(conn, results, terms)
+    if scenes:
+        _boost_scene_results(conn, results, scenes)
 
     sorted_results = sorted(results.values(), key=lambda r: -r["score"])
     if not sorted_results:
@@ -1854,6 +1939,26 @@ def _boost_search_results(
             except (sqlite3.Error, ArithmeticError, TypeError, ValueError) as exc:
                 _log_fallback_exception("skill-graph: search stat boost failed", exc)
     conn.commit()
+
+
+def _boost_scene_results(
+    conn: sqlite3.Connection, results: dict[str, dict[str, Any]], scenes: list[str],
+) -> None:
+    """Soft-boost matching scenes while preserving the parent's isolated search stats."""
+    scene_set = {scene.lower() for scene in scenes}
+    for sname, result in results.items():
+        row = conn.execute("SELECT scenes FROM skill_nodes WHERE name = ?", (sname,)).fetchone()
+        if not row:
+            continue
+        try:
+            skill_scenes = json.loads(row[0])
+            if isinstance(skill_scenes, list) and skill_scenes:
+                skill_set = {scene.lower() for scene in skill_scenes}
+                if skill_set != {"common"} and scene_set & skill_set:
+                    result["score"] *= 1.3
+                    result["_scene_boost"] = True
+        except (json.JSONDecodeError, TypeError, AttributeError) as exc:
+            _log_fallback_exception("skill-graph: invalid scene metadata", exc)
 
 
 def _fallback_search(query: str, conn: sqlite3.Connection, limit: int = 10) -> list[dict[str, Any]]:
@@ -2000,6 +2105,40 @@ def _migrate_db(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE skill_term_stats ADD COLUMN last_loaded TEXT")
     except sqlite3.OperationalError:
         pass
+    # v6: enriched_at for cooldown tracking
+    try:
+        conn.execute(
+            "ALTER TABLE skill_nodes ADD COLUMN enriched_at TEXT DEFAULT NULL")
+    except sqlite3.OperationalError:
+        pass
+
+    # v4: scenes + enriched for LLM-powered scene/tag generation
+    for col, col_type in (
+        ("scenes", "TEXT DEFAULT '[]'"),
+        ("enriched", "INTEGER DEFAULT 0"),
+    ):
+        try:
+            conn.execute(f"ALTER TABLE skill_nodes ADD COLUMN {col} {col_type}")
+        except sqlite3.OperationalError:
+            pass
+
+    # v7: migrate auto_tagged → enriched (rename)
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(skill_nodes)")}
+        if "auto_tagged" in cols and "enriched" in cols:
+            conn.execute(
+                "UPDATE skill_nodes SET enriched = auto_tagged "
+                "WHERE enriched = 0 AND auto_tagged = 1"
+            )
+        if "auto_tagged_at" in cols and "enriched_at" in cols:
+            conn.execute(
+                "UPDATE skill_nodes SET enriched_at = auto_tagged_at "
+                "WHERE enriched_at IS NULL AND auto_tagged_at IS NOT NULL"
+            )
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
+
     # v3: soft delete + needs_organizing for lifecycle management
     for col, col_type in (
         ("is_deleted", "INTEGER DEFAULT 0"),
@@ -2010,6 +2149,44 @@ def _migrate_db(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE skill_nodes ADD COLUMN {col} {col_type}")
         except sqlite3.OperationalError:
             pass
+
+    # v5: FTS5 scenes column — virtual tables can't be ALTERed, must rebuild
+    _fts_cols = conn.execute("PRAGMA table_info(skill_fts)").fetchall()
+    _fts_names = {row[1] for row in _fts_cols}
+    if "scenes" not in _fts_names:
+        logger.info("skill-graph: migrating FTS table — adding scenes column")
+        # Save existing data (fetch all + commit to release read lock before DROP)
+        _rows = conn.execute(
+            "SELECT name, category, description, tags FROM skill_fts"
+        ).fetchall()
+        conn.commit()
+        # Drop old FTS + shadow tables
+        for _t in ("skill_fts", "skill_fts_data", "skill_fts_idx",
+                    "skill_fts_docsize", "skill_fts_config"):
+            conn.execute(f"DROP TABLE IF EXISTS {_t}")
+        # Recreate with scenes column
+        conn.executescript("""
+            CREATE VIRTUAL TABLE skill_fts USING fts5(
+                name, category, description, tags, scenes,
+                tokenize='porter unicode61'
+            );
+        """)
+        # Repopulate (scenes data may not exist yet, so use empty string)
+        for _r in _rows:
+            _skill_scenes = conn.execute(
+                "SELECT scenes FROM skill_nodes WHERE name = ?", (_r["name"],)
+            ).fetchone()
+            _scenes_text = " ".join(
+                json.loads(_skill_scenes[0])
+            ) if _skill_scenes and _skill_scenes[0] else ""
+            conn.execute(
+                "INSERT INTO skill_fts (name, category, description, tags, scenes) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (_r["name"], _r["category"], _r["description"], _r["tags"],
+                 _scenes_text),
+            )
+        conn.commit()
+        logger.info("skill-graph: FTS migration complete — %d rows repopulated", len(_rows))
 
 
 
@@ -2374,6 +2551,7 @@ def _slash_help() -> str:
         "  /skill-graph config           Show configuration (paths, DB)\n"
         "  /skill-graph status           Show graph stats\n"
         "  /skill-graph rebuild          Force full graph rebuild\n"
+        "  /skill-graph scene [list|show]  List scene distribution or show skills per scene\n"
     )
 
 
@@ -2403,6 +2581,56 @@ def _handle_slash_discovery(subcmd: str, rest: str) -> str:
                 KeyError, AttributeError, IndexError) as exc:
             _log_fallback_exception("skill-graph: search failed", exc)
             return "Search failed: could not search skills"
+
+    elif subcmd == "scene":
+        scene_sub = rest.strip().split(None, 1)[0].lower() if rest.strip() else "list"
+        scene_arg = rest.strip().split(None, 1)[1] if len(rest.strip().split(None, 1)) > 1 else ""
+        try:
+            conn = _ensure_graph()
+            if scene_sub == "list":
+                rows = conn.execute("""
+                    SELECT scenes FROM skill_nodes
+                    WHERE (is_deleted IS NULL OR is_deleted = 0)
+                """).fetchall()
+                counts = {}
+                untagged = 0
+                for row in rows:
+                    try:
+                        slist = json.loads(row["scenes"]) if row["scenes"] else []
+                    except Exception:
+                        slist = []
+                    if not slist:
+                        untagged += 1
+                    for s in slist:
+                        counts[s] = counts.get(s, 0) + 1
+                lines = [f"Scene distribution ({len(rows)} skills):", ""]
+                for s in SCENE_VOCABULARY:
+                    lines.append(f"  {s:12s} {counts.get(s, 0):4d}")
+                if untagged:
+                    lines.append(f"  {'(untagged)':12s} {untagged:4d}")
+                other = sum(v for k, v in counts.items() if k not in SCENE_VOCABULARY)
+                if other:
+                    lines.append(f"  {'(other)':12s} {other:4d}")
+                return "\n".join(lines)
+            elif scene_sub == "show" and scene_arg:
+                rows = conn.execute("""
+                    SELECT name, description FROM skill_nodes
+                    WHERE (is_deleted IS NULL OR is_deleted = 0)
+                    AND instr(scenes, ?) > 0
+                    ORDER BY name
+                """, (json.dumps(scene_arg),)).fetchall()
+                if not rows:
+                    return f"No skills with scene: {scene_arg}"
+                lines = [f"Skills with scene '{scene_arg}' ({len(rows)}):", ""]
+                for row in rows:
+                    desc = (row["description"] or "")[:80]
+                    lines.append(f"  {row['name']:40s} {desc}")
+                return "\n".join(lines)
+            else:
+                return "Usage: /sg scene list | /sg scene show <scene-name>"
+        except Exception as e:
+            logger.exception("skill-graph: scene command failed")
+            return f"Scene command failed: {e}"
 
     elif subcmd == "list":
         try:
@@ -2475,20 +2703,12 @@ def _handle_slash_command(args: str) -> str | None:
     subcmd = parts[0].lower() if parts else "help"
     rest = parts[1] if len(parts) > 1 else ""
 
-    if subcmd in ("status", "stats", "search", "list", "score", "explain"):
+    if subcmd in ("status", "stats", "search", "list", "score", "explain", "scene"):
         return _handle_slash_discovery(subcmd, rest)
     if subcmd == "config":
         return _slash_graph_config(rest)
     if subcmd == "rebuild":
-        try:
-            conn = _ensure_graph()
-            with _graph_lock:
-                count = _full_rebuild(conn)
-            return f"Skill graph rebuilt: {count} skills indexed."
-        except (sqlite3.Error, OSError, RuntimeError, TypeError, ValueError,
-                KeyError, AttributeError, IndexError, yaml.YAMLError) as exc:
-            _log_fallback_exception("skill-graph: rebuild failed", exc)
-            return "Rebuild failed: could not rebuild skill graph"
+        return _slash_graph_rebuild(rest)
 
     if subcmd == "show":
         """Show full skill content (preview)."""
@@ -2584,6 +2804,11 @@ def _handle_skill_graph_search(args: dict | None = None, **kw) -> str:
     query = args.get("query", "") if isinstance(args, dict) else ""
     limit = int(args.get("limit", 10)) if isinstance(args, dict) else 10
     list_all = args.get("list_all", False) if isinstance(args, dict) else False
+    scenes = args.get("scenes") if isinstance(args, dict) else None
+    if isinstance(scenes, str):
+        scenes = [s.strip() for s in scenes.split(",") if s.strip()]
+    elif not isinstance(scenes, list):
+        scenes = None
 
     if not query and not list_all:
         return json.dumps({
@@ -2630,7 +2855,10 @@ def _handle_skill_graph_search(args: dict | None = None, **kw) -> str:
                     "note": "list_all=True — results sorted by name, not by relevance score.",
                 }, ensure_ascii=False)
 
-            results = _search_graph(query, conn, limit=limit)
+            search_kwargs: dict[str, Any] = {"limit": limit}
+            if scenes:
+                search_kwargs["scenes"] = scenes
+            results = _search_graph(query, conn, **search_kwargs)
             total = conn.execute("SELECT COUNT(*) FROM skill_nodes").fetchone()[0]
             result_names = [r["name"] for r in results]
             edges_between = []
@@ -2844,6 +3072,11 @@ def register(ctx):
                         "type": "boolean",
                         "description": "List all available skills by name (bypasses scoring). Use when search results have low confidence.",
                         "default": False,
+                    },
+                    "scenes": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional scene filter — skills matching these scenes get ×1.3 score boost. Use scene vocabulary: coding, writing, research, design, devops, hermes, media, common. Soft weighting, not hard filtering.",
                     },
                 },
             },
@@ -3130,5 +3363,5 @@ def register(ctx):
 
     logger.info(
         "skill-graph plugin registered: tools=skill_graph_search+skill_load+skill_graph_config, "
-        "cmd=/skill-graph, hooks=on_session_start+post_tool_call+pre_tool_call"
+        "cmd=/skill-graph, hooks=on_session_start+post_tool_call+pre_tool_call+pre_llm_call"
     )
