@@ -180,12 +180,16 @@ class StreamDeliveryMixin:
         def deliver(tail: str) -> None:
             # Recorded only once shown (as ``_fire_stream_delta``): a held tail must not become an
             # interrupted turn's untransformed partial final. A still-held handoff head keeps its tail.
+            # Under topic quarantine the tail is recorded WITHOUT delivery: the buffered text is
+            # the quarantine's publication input.
             tail = _feed_handoff_hold(self, tail)
             if not tail:
                 return
             # A registered terminal-response guard must see the whole candidate before any
             # user-visible callback: record without publishing (the gate releases or discards it).
-            if getattr(self, "_defer_final_response_stream_delivery", False):
+            if getattr(self, "_defer_final_response_stream_delivery", False) or getattr(
+                self, "_topic_segmentation_enabled", False
+            ):
                 self._record_streamed_assistant_text(tail)
             elif self._deliver_to_stream_callbacks(tail):
                 self._record_streamed_assistant_text(tail)
@@ -310,6 +314,8 @@ class StreamDeliveryMixin:
 
     def _fire_streamed_codex_commentary(self, text: str) -> None:
         """Deliver a completed live Codex commentary message immediately."""
+        if getattr(self, "_topic_segmentation_enabled", False):
+            return
         if getattr(self, "interim_assistant_callback", None) is None or not isinstance(text, str):
             return
         visible = self._visible_commentary(text)
@@ -321,7 +327,7 @@ class StreamDeliveryMixin:
         """Surface a real mid-turn assistant commentary message to the UI layer. Does NOT set
         ``_response_was_previewed`` ("the final response was shown") — the CLI would then suppress a
         different final summary."""
-        if not isinstance(assistant_msg, dict):
+        if getattr(self, "_topic_segmentation_enabled", False) or not isinstance(assistant_msg, dict):
             return
         commentary_parts = self._extract_codex_interim_visible_parts(assistant_msg)
         # Dedup within this message and against earlier deliveries, first occurrence wins.
@@ -431,6 +437,8 @@ class StreamDeliveryMixin:
         self._enqueue_stream_hook("on_stream_start")
 
     def _emit_stream_end(self, *, final_text: str, finished: bool, error: str | None) -> None:
+        if getattr(self, "_topic_segmentation_enabled", False):
+            return
         self._enqueue_stream_hook("on_stream_end", final_text=final_text, finished=finished, error=error)
 
     def _fire_stream_delta(self, text: str) -> None:
@@ -471,7 +479,11 @@ class StreamDeliveryMixin:
         # recovery record, but defer callback and plugin stream publication until the
         # candidate passes the terminal gate. Tool-call commentary is emitted later by
         # the ordinary durable-before-interim path.
-        if getattr(self, "_defer_final_response_stream_delivery", False):
+        # A delta may already be a final candidate; no callback or plugin
+        # observer can see it until the selected-store transition commits.
+        if getattr(self, "_defer_final_response_stream_delivery", False) or getattr(
+            self, "_topic_segmentation_enabled", False
+        ):
             self._record_streamed_assistant_text(text)
             return
         delivered = self._deliver_to_stream_callbacks(text)
@@ -500,6 +512,8 @@ class StreamDeliveryMixin:
         provider reasoning delta and stops inline forwarding for the rest of this model response."""
         if not inline:
             self._native_reasoning_streamed = True
+        if getattr(self, "_topic_segmentation_enabled", False):
+            return
         if self._stream_writer_superseded():
             # Single-writer guard (#65991): fence out a superseded stream's reasoning deltas the same way as
             # content deltas.
