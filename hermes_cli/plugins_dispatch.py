@@ -50,6 +50,10 @@ _HOOK_TIMEOUT_BOUNDED_HOOKS: set[str] = {
     "pre_command",
     # Fires inside the compression commit window (lease held): a hung plugin must not wedge the session.
     "post_compaction",
+    # Whole-batch skill policy gate: bounded so a hung policy plugin cannot wedge every
+    # skill_manage call; the gate itself decides fail-open (optional) vs fail-closed
+    # (skill_policy.required) from the failed-callback list.
+    "pre_skill_batch",
 }
 # Hooks whose calls are told apart by another payload field: one session's commands are one
 # sequence, so a still-running callback skips that session's next command, not another session's.
@@ -57,8 +61,13 @@ _HOOK_CALL_IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
     "pre_command": ("session_key",), "post_compaction": ("session_id",), "on_session_open": ("session_id",),
 }
 
-# Policy hooks: timeout / still-running must fail closed. ``pre_tool_call`` returns a
-# block directive; ``pre_final_response`` returns a safe replacement because its wire
+# Policy hooks: timeout / still-running must fail closed (block the tool).
+# pre_tool_call is the dispatcher-level fail-closed policy hook.
+# pre_skill_batch is bounded (below) but deliberately NOT fail-closed here: whether a
+# no-decision outcome blocks is a policy-layer call — the skill batch gate reads the
+# failed-callback list and fails closed only when skill_policy.required names the hook
+# (tools/skill_manager_tool._gate_skill_batch); an optional consumer stays fail-open.
+# pre_final_response fails closed with a safe replacement rather than a block: its wire
 # contract has no block action and must never expose an unchecked candidate.
 _HOOK_TIMEOUT_FAIL_CLOSED_HOOKS: set[str] = {"pre_tool_call", "pre_final_response"}
 # Documented parent-thread serialization contract — never run on a timeout worker (hooks.md).
@@ -72,6 +81,15 @@ _PRE_FINAL_RESPONSE_FAILURE_CORRECTION = (
     "Execution has not been confirmed because the final-response policy hook did not return safely. "
     "No execution claim is being made."
 )
+
+
+def _timeout_block_message(hook_name: str) -> str:
+    """Fail-closed timeout directive for *hook_name*. ``pre_tool_call`` keeps the historical
+    literal (re-exported above); other fail-closed hooks name themselves so a gate can tell
+    an injected timeout block from a policy's real decision."""
+    if hook_name == "pre_tool_call":
+        return _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE
+    return f"{hook_name} plugin callback timed out or is still running"
 
 # The one hook whose callback rewrites the reply the user would otherwise see streaming.
 STREAM_HOLDING_HOOK = "transform_llm_output"
@@ -316,10 +334,15 @@ class PluginDispatchMixin:
                         if failed is not None:
                             failed.append(cb)
                         if fail_closed:
+                            # pre_final_response fails closed with a safe replacement (its
+                            # wire contract has no block action); every other fail-closed
+                            # hook blocks, naming itself so a gate can tell an injected
+                            # timeout block from a policy's real decision.
                             if hook_name == "pre_final_response":
                                 results.append({"action": "replace", "response": _PRE_FINAL_RESPONSE_FAILURE_CORRECTION})
                             else:
-                                results.append({"action": "block", "message": _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE})
+                                results.append({"action": "block",
+                                                "message": _timeout_block_message(hook_name)})
                         continue
                 else:
                     ret = self._invoke_hook_callback(cb, kwargs)
@@ -652,7 +675,7 @@ class PluginDispatchMixin:
             except TimeoutError:
                 logger.warning("Hook '%s' callback %s timed out after %.0fs", hook_name, callback_name, timeout)
                 if fail_closed:  # policy hook: fail closed with a block directive
-                    results.append({"action": "block", "message": _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE})
+                    results.append({"action": "block", "message": _timeout_block_message(hook_name)})
             except (Exception, SystemExit) as exc:
                 # Same isolation + failure contract as the sync path (#111922 warn-once, #109624
                 # a raising policy guard fails closed).
