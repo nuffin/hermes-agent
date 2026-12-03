@@ -718,6 +718,14 @@ def _publish_selected_topic_answer(
         return final_response, failed, completed, turn_exit_reason, True
     if not final_response or interrupted or failed:
         return final_response, failed, completed, turn_exit_reason, False
+    # A pre_final_response directive is terminal guard output, not an assistant
+    # answer: the gate path already streamed and recorded it exactly once
+    # (``_release_deferred_final_response`` + the durable assistant row the gate
+    # commit wrote). Re-publishing it here would double-deliver the directive to
+    # every stream consumer, so this fence stands down — its non-publication sides
+    # (persist, topic lifecycle, quarantine) already ran in ``_persist_step``.
+    if getattr(agent, "_final_response_was_gate_directive", False):
+        return final_response, failed, completed, turn_exit_reason, True
     # _persist_session returns None and the SQLite flush swallows append errors
     # into False. Selection alone is not proof of an accepted answer.
     tail = messages[-1] if messages else None
