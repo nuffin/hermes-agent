@@ -149,7 +149,7 @@ def _check_tool_file_write(**kw) -> dict | None:
     if tool_name not in _WRITE_TOOLS:
         return None
 
-    args = kw.get("arguments", {})
+    args = kw.get("args", {})
     if not isinstance(args, dict):
         return None
 

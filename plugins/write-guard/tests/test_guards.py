@@ -123,27 +123,30 @@ class TestPreToolCall:
         f = tmp_path / "exists.txt"
         f.write_text("hello")
         result = write_guard._check_tool_file_write(
-            tool_name="write_file", arguments={"path": str(f)}
+            tool_name="write_file", args={"path": str(f)}
         )
         assert result is not None
         assert result["action"] == "block"
 
-    def test_allows_new_file(self, tmp_path):
+    def test_allows_new_file(self, tmp_path, monkeypatch):
         f = tmp_path / "new.txt"
+        # tmp_path may live inside a git repo (e.g. --basetemp under a checkout);
+        # the "no rule matches → allow" contract is independent of that, so pin it.
+        monkeypatch.setattr(write_guard, "_in_git_repo", lambda _p: False)
         result = write_guard._check_tool_file_write(
-            tool_name="write_file", arguments={"path": str(f)}
+            tool_name="write_file", args={"path": str(f)}
         )
         assert result is None
 
     def test_ignores_non_write_tools(self):
         result = write_guard._check_tool_file_write(
-            tool_name="read_file", arguments={"path": "/etc/hosts"}
+            tool_name="read_file", args={"path": "/etc/hosts"}
         )
         assert result is None
 
     def test_ignores_missing_path(self):
         result = write_guard._check_tool_file_write(
-            tool_name="write_file", arguments={"content": "x"}
+            tool_name="write_file", args={"content": "x"}
         )
         assert result is None
 
@@ -151,7 +154,7 @@ class TestPreToolCall:
         f = tmp_path / "patchme.py"
         f.write_text("# old")
         result = write_guard._check_tool_file_write(
-            tool_name="patch", arguments={"path": str(f)}
+            tool_name="patch", args={"path": str(f)}
         )
         assert result is not None
         assert result["action"] == "block"
@@ -160,7 +163,7 @@ class TestPreToolCall:
         d = tmp_path / "adir"
         d.mkdir()
         result = write_guard._check_tool_file_write(
-            tool_name="write_file", arguments={"path": str(d)}
+            tool_name="write_file", args={"path": str(d)}
         )
         assert result is not None
         assert "directory" in result["reason"]
