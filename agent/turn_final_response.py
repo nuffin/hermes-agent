@@ -14,7 +14,7 @@ from typing import Any, Callable, Dict, Literal, Optional
 from agent.message_metadata import append_message
 from agent.reasoning_promotion import answer_in_reasoning_capability
 from agent.repetition_guard import STOP_PATH_MIN_CHARS, is_runaway_repetition
-from agent.stream_delivery import publish_held_final_row, settle_handoff_hold
+from agent.stream_delivery import settle_handoff_hold
 from agent.turn_failure_copy import stamp_failure
 from agent.turn_empty_response import (
     housekeeping_reply_line, recover_empty_response, take_housekeeping_reply_line,
@@ -385,6 +385,10 @@ def finish_text_response(
         _pre_final_action, _pre_final_payload = None, None
         _pre_final_attempt = 0
 
+    # True when the gate's directive text itself became this turn's final_response
+    # ("replace" payload or the nudge-limit fallback): the gate is the sole
+    # publisher of a directive, so downstream publication fences must not re-emit it.
+    _pre_final_directive_final = False
     if _pre_final_action == "continue":
         if _pre_final_attempt < _PRE_FINAL_RESPONSE_NUDGE_LIMIT:
             agent._pre_final_response_nudges = _pre_final_attempt + 1
@@ -404,10 +408,13 @@ def finish_text_response(
             final_response = None
             return _verdict("continue")
         final_response = _PRE_FINAL_RESPONSE_LIMIT_FALLBACK
+        _pre_final_directive_final = True
     elif _pre_final_action == "replace":
         final_response = _pre_final_payload
+        _pre_final_directive_final = True
     else:
         agent._pre_final_response_nudges = 0
+    agent._final_response_was_gate_directive = _pre_final_directive_final
 
     agent._clear_status_buffer()
 
@@ -538,39 +545,14 @@ def finish_text_response(
         return _verdict("continue")
 
     from agent.turn_response_persistence import commit_final_text_response
+    # ``commit_final_text_response`` is the single commit seam: it applies the
+    # output transform, publishes the held row, appends ``final_msg`` and makes it
+    # durable. The pre-extraction inline copy of that block survived the seam
+    # extraction and appended the same ``final_msg`` a second time (duplicate
+    # durable assistant row for every final text response, gate-directive or not).
     final_response = commit_final_text_response(
         agent, messages, conversation_history, final_msg, final_response, _promoted, _joined,
     )
-    # Plugins rewrite the reply BEFORE it is appended and flushed: SQLite treats a non-blank
-    # assistant row as settled, so a transform after this write would reach the user but never
-    # the stored/replayed transcript (#44239). finalize_turn reads the recorded outcome; like
-    # there, an interrupted turn keeps the raw text.
-    from agent.turn_finalizer import apply_llm_output_transform
-    _transformed = False
-    if not getattr(agent, "_interrupt_requested", False) and not getattr(agent, "_topic_segmentation_enabled", False):
-        final_response, _transformed, _ = apply_llm_output_transform(
-            agent, final_response, turn_id=getattr(agent, "_current_turn_id", "") or "", logger=logger,
-        )
-    if _transformed:
-        if _promoted:
-            final_msg["api_content"] = final_response
-        else:
-            final_msg["content"] = final_response
-    publish_held_final_row(agent, final_msg, final_response, _joined)
-
-    append_message(messages, final_msg)
-    # Make the answer durable before leaving the loop (_DB_PERSISTED_MARKER keeps
-    # _persist_session idempotent). Failure must NOT abort the turn: finalize retries.
-    if not getattr(agent, "_topic_segmentation_enabled", False):
-        try:
-            agent._flush_messages_to_session_db(messages, conversation_history)
-        except Exception:
-            logger.warning(
-                "final text-turn flush failed (session=%s) — reply is "
-                "not yet durable; relying on finalize_turn retry",
-                getattr(agent, "session_id", None) or "none",
-                exc_info=True,
-            )
 
     _release = getattr(agent, "_release_deferred_final_response", None)
     if callable(_release):

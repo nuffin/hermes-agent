@@ -678,6 +678,10 @@ _PER_TURN_RESET_STATE: tuple[tuple[str, Any], ...] = (
     ("_iteration_budget_warning_injected", False),
     ("_run_budget_wrapup_injected", False), ("_verification_stop_nudges", 0),
     ("_pre_verify_nudges", 0), ("_lsp_turn_end_notes", 0),
+    # Clear the pre_final_response gate's directive ownership flag: a directive was
+    # "replace"/fallback -> final_response for exactly one turn (the gate is its
+    # sole publisher; the topic publication fence reads this to stand down).
+    ("_final_response_was_gate_directive", False),
 )
 
 
