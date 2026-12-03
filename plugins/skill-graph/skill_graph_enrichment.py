@@ -3,10 +3,27 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from typing import Any
 
 import hermes_yaml as yaml
+
+# Chat-completions URL resolution, shared by enrichment and intent split.
+# Providers version their OpenAI-compatible bases differently (/v1, zai /paas/v4);
+# appending /v1/chat/completions unconditionally yields /v4/v1/... and a 404.
+_VERSION_SEGMENT = re.compile(r"^v\d+(?:\.\d+)?$")
+
+
+def chat_completions_url(base_url: str) -> str:
+    """Resolve the chat-completions endpoint for an OpenAI-compatible base URL."""
+    base = base_url.rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base
+    if _VERSION_SEGMENT.match(base.rsplit("/", 1)[-1]):
+        return f"{base}/chat/completions"
+    return f"{base}/v1/chat/completions"
+
 
 # ── LLM Enrichment ────────────────────────────────────────────────────────────
 
@@ -183,11 +200,6 @@ def call_llm_for_enrichment(prompt: str, *, request_enrichment, logger) -> dict[
             model_name = ""
         model_name = model_name or "deepseek-v4-flash"
 
-        # Normalise base_url: strip /v1 suffix if present (we add it below)
-        base_url = base_url.rstrip("/")
-        if base_url.endswith("/v1"):
-            base_url = base_url[:-3]
-
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -198,7 +210,7 @@ def call_llm_for_enrichment(prompt: str, *, request_enrichment, logger) -> dict[
             "temperature": 0.3,
             "max_tokens": 2048,
         }
-        return request_enrichment(f"{base_url}/v1/chat/completions", headers, payload)
+        return request_enrichment(chat_completions_url(base_url), headers, payload)
     except (ImportError, OSError, TypeError, ValueError, AttributeError,
             RuntimeError, KeyError, yaml.YAMLError):
         logger.warning("skill-graph: enrichment unavailable [location=enrichment.setup]")
@@ -333,10 +345,6 @@ def split_intents(
             RuntimeError, yaml.YAMLError) as exc:
         log_fallback_exception("skill-graph: intent split model fallback", exc)
 
-    base_url = base_url.rstrip("/")
-    if base_url.endswith("/v1"):
-        base_url = base_url[:-3]
-
     # Build topic-continuation prompt section (only when prev_intents given)
     topic_section = ""
     if prev_intents:
@@ -385,7 +393,7 @@ def split_intents(
     for _attempt in range(3):
         try:
             resp = requests.post(
-                f"{base_url}/v1/chat/completions",
+                chat_completions_url(base_url),
                 headers=headers,
                 json=payload,
                 timeout=30,

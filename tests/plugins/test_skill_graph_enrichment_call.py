@@ -266,3 +266,53 @@ def test_prompt_scene_vocabulary_and_response_contract(request_env):
     assert "x" * 4001 not in prompt
     assert module._parse_enrichment_response({"choices": [{"message": {"content": ""}}]}) == (True, None)
     assert module._parse_enrichment_response({"choices": [{"message": {"content": "[]"}}]}) == (False, None)
+
+
+@pytest.mark.parametrize("base_url, expected", [
+    ("https://api.openai.com/v1",
+     "https://api.openai.com/v1/chat/completions"),
+    ("https://api.openai.com/v1/",
+     "https://api.openai.com/v1/chat/completions"),
+    ("https://openrouter.ai/api/v1",
+     "https://openrouter.ai/api/v1/chat/completions"),
+    ("https://open.bigmodel.cn/api/coding/paas/v4",
+     "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions"),
+    ("https://api.z.ai/api/paas/v4/",
+     "https://api.z.ai/api/paas/v4/chat/completions"),
+    ("https://generativelanguage.googleapis.com/v1beta/openai",
+     "https://generativelanguage.googleapis.com/v1beta/openai/v1/chat/completions"),
+    ("https://my-proxy.example.com",
+     "https://my-proxy.example.com/v1/chat/completions"),
+    ("https://my-proxy.example.com/api",
+     "https://my-proxy.example.com/api/v1/chat/completions"),
+    ("https://api.openai.com/v1/chat/completions",
+     "https://api.openai.com/v1/chat/completions"),
+    ("https://open.bigmodel.cn/api/coding/paas/v4/chat/completions/",
+     "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions"),
+])
+def test_chat_completions_url_version_resolution(request_env, base_url, expected):
+    module, _, _, _ = request_env
+    assert module._enrichment_impl.chat_completions_url(base_url) == expected
+
+
+def test_enrichment_url_with_versioned_base(request_env, monkeypatch):
+    module, _, _, _ = request_env
+    monkeypatch.setenv("TEST_ENRICH_URL", "https://test.invalid/paas/v4")
+    calls = _responses(monkeypatch, [Response('{"tags": ["docker"]}')])
+    assert module._call_llm_for_enrichment(SECRET) == {"tags": ["docker"]}
+    assert calls[0][0] == "https://test.invalid/paas/v4/chat/completions"
+
+
+def test_intent_split_url_with_versioned_base(request_env, monkeypatch):
+    module, _, _, _ = request_env
+    calls = _responses(monkeypatch, [Response(
+        '{"intents": ["Refactor the docker build script."], "scene": "devops"}'
+    )])
+    result = module._enrichment_impl.split_intents(
+        SECRET,
+        resolve_provider=lambda: ("test", SECRET, "https://test.invalid/paas/v4"),
+        logger=logging.getLogger("test_skill_graph_intent_split_url"),
+        log_fallback_exception=lambda *args: None,
+    )
+    assert result == (["Refactor the docker build script."], "devops", None)
+    assert calls[0][0] == "https://test.invalid/paas/v4/chat/completions"
