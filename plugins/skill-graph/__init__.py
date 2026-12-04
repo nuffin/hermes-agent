@@ -198,6 +198,23 @@ def _db_path() -> Path:
     return hermes_home / "personal" / GRAPH_DB_FILENAME
 
 
+def _skill_in_graph(name: str) -> bool:
+    """True when ``name`` is a node in the skill graph (i.e. lives in a source_dir).
+
+    Fail-open: any DB error returns False so a broken graph never blocks skill_view().
+    """
+    try:
+        conn = _get_conn()
+        try:
+            row = conn.execute("SELECT 1 FROM skill_nodes WHERE name = ? LIMIT 1", (name,)).fetchone()
+        finally:
+            conn.close()
+        return row is not None
+    except Exception as exc:
+        _log_fallback_exception(f"skill-graph: graph lookup for '{name}' failed; not blocking", exc)
+        return False
+
+
 def _get_conn() -> sqlite3.Connection:
     """Get a thread-safe connection."""
     db_path = _db_path()
@@ -1733,6 +1750,7 @@ def register(ctx):
     def _on_pre_tool_call(tool_name: str, args: dict | None = None, **kw: Any) -> dict | str | None:
         nonlocal _graph_searched, _graph_mode, _last_turn_id
         turn_id = kw.get("turn_id", "")
+        args = args if isinstance(args, dict) else {}
 
         # Per-turn reset: when turn_id changes, clear the flag
         if turn_id and turn_id != _last_turn_id:
@@ -1743,6 +1761,23 @@ def register(ctx):
         if tool_name in {"skill_graph_search", "skill_load"}:
             _graph_searched = True
             return None
+
+        # [fork-only] skill_graph_mode: skills that live in a graph source_dir
+        # must be loaded through skill_load(), not skill_view(). skill_view()
+        # bypasses the graph (no stats, no routing) and lets the model skip
+        # discovery by name-guessing. Only graph-managed names are blocked:
+        # bundled/plugin/PS skills are not in the graph and skill_load() cannot
+        # serve them, so those calls pass through untouched. A call carrying
+        # file_path is reading a linked reference file of an already-loaded
+        # skill and is never gated.
+        if _graph_mode and tool_name == "skill_view" and not args.get("file_path"):
+            name = str(args.get("name") or "").strip()
+            if name and _skill_in_graph(name):
+                return {"action": "block", "message": (
+                    f"skill_view('{name}') is blocked in this profile: the skill is "
+                    f"graph-managed and skill_graph_mode requires skill_load('{name}'). "
+                    f"Call skill_load(name='{name}') instead."
+                )}
 
         # Check gating: skill-graph mode + restricted tool + not yet searched
         if (
