@@ -234,6 +234,14 @@ class CLIChatTurnMixin:
             and getattr(self, "_compression_config_seen_agent", None) is agent
         ):
             return
+        # A GatewayAgent's ``context_compressor`` is a read-only status view; the
+        # real compressor lives in the gateway process, so there is nothing to
+        # hot-reload here. Record the signature so we do not retry every turn.
+        if not hasattr(getattr(agent, "context_compressor", None), "_coerce_threshold_tokens_cap"):
+            logger.debug("compression config sync skipped: agent has no live compressor (gateway-backed view)")
+            self._compression_config_seen = signature
+            self._compression_config_seen_agent = agent
+            return
         try:
             apply_live_compression_config(agent, cfg)
         except Exception as e:
